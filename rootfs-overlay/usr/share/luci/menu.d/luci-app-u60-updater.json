@@ -1,0 +1,14 @@
+{
+	"admin/system/u60-updater": {
+		"title": "U60 固件升级",
+		"order": 90,
+		"action": {
+			"type": "view",
+			"path": "u60/updater"
+		},
+		"depends": {
+			"acl": [ "luci-app-u60-updater" ],
+			"uci": { "u60_updater": true }
+		}
+	}
+}

@@ -1,0 +1,8 @@
+config updater 'main'
+	option github_repo 'baoeig/openwrt-Mu5250'
+	option mirror ''
+	option auto_update '0'
+	option schedule_type 'daily'
+	option hour '4'
+	option minute '0'
+	option cron_expr ''

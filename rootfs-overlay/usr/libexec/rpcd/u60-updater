@@ -1,0 +1,177 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# rpcd exec 插件: ubus 对象 "u60-updater"，为 LuCI 前端提供状态/检查/升级/回退接口
+# shellcheck disable=SC1090,SC2154
+set -u
+
+U60_LIB="${U60_UPDATER_LIB:-/usr/libexec/u60-updater/common.sh}"
+. "$U60_LIB"
+
+U60_BIN="${U60_UPDATER_BIN:-/usr/sbin/u60-updater}"
+
+# 将 stdin 文本转为 JSON 字符串内容（不含两侧引号）
+json_escape() {
+	tr -d '\000-\010\013-\037' \
+		| sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e "s/$(printf '\t')/\\\\t/g" \
+		| awk 'NR > 1 { printf "\\n" } { printf "%s", $0 }'
+}
+
+esc_str() {
+	printf '%s' "${1:-}" | json_escape
+}
+
+esc_file() {
+	if [ -r "$1" ]; then
+		head -c 16384 "$1" | json_escape
+	fi
+}
+
+u60_bootctl_bin() {
+	for _p in "${U60_BOOTCTL:-}" /usr/sbin/u60-bootctl /data/openwrt-custom/bin/u60-bootctl; do
+		if [ -n "$_p" ] && [ -x "$_p" ]; then
+			printf '%s' "$_p"
+			return 0
+		fi
+	done
+	return 1
+}
+
+bootctl_json() {
+	_bc="$(u60_bootctl_bin || :)"
+	_out=""
+	if [ -n "$_bc" ]; then
+		_lines="$("$_bc" status 2>/dev/null || :)"
+		while IFS='=' read -r _k _v; do
+			case "$_k" in
+				'' | *[!a-z0-9_]*) continue ;;
+			esac
+			_out="$_out,\"$_k\":\"$(esc_str "$_v")\""
+		done <<EOF
+$_lines
+EOF
+	fi
+	printf '{%s}' "${_out#,}"
+}
+
+check_json() {
+	_ctime="$(cat "$U60_CHECK_TIME_FILE" 2>/dev/null || :)"
+	_ctag="$(cat "$U60_CHECK_TAG_FILE" 2>/dev/null || :)"
+	_cpub="$(cat "$U60_CHECK_PUBLISHED_FILE" 2>/dev/null || :)"
+	_cerr="$(cat "$U60_CHECK_ERROR_FILE" 2>/dev/null || :)"
+	_cur="$(u60_current_tag)"
+	_avail=false
+	if [ -n "$_ctag" ] && [ "$_ctag" != "$_cur" ]; then
+		_avail=true
+	fi
+	printf '{"time":"%s","tag":"%s","published":"%s","error":"%s","update_available":%s,"notes":"%s"}' \
+		"$(esc_str "$_ctime")" "$(esc_str "$_ctag")" "$(esc_str "$_cpub")" \
+		"$(esc_str "$_cerr")" "$_avail" "$(esc_file "$U60_CHECK_NOTES_FILE")"
+}
+
+upgrade_json() {
+	_running=false
+	if [ -d "$U60_LOCK_DIR" ]; then
+		_running=true
+	fi
+	printf '{"running":%s,"result":"%s","tag":"%s","time":"%s"}' \
+		"$_running" \
+		"$(esc_str "$(u60_read_kv "$U60_UPGRADE_STATUS_FILE" result)")" \
+		"$(esc_str "$(u60_read_kv "$U60_UPGRADE_STATUS_FILE" tag)")" \
+		"$(esc_str "$(u60_read_kv "$U60_UPGRADE_STATUS_FILE" time)")"
+}
+
+m_status() {
+	printf '{"version":{"release_tag":"%s","upstream_sha":"%s","upstream_short":"%s","build_time":"%s"},"bootctl":%s,"check":%s,"upgrade":%s,"state_dir":"%s"}\n' \
+		"$(esc_str "$(u60_current_tag)")" \
+		"$(esc_str "$(u60_version_get UPSTREAM_SHA '')")" \
+		"$(esc_str "$(u60_version_get UPSTREAM_SHORT '')")" \
+		"$(esc_str "$(u60_version_get BUILD_TIME '')")" \
+		"$(bootctl_json)" "$(check_json)" "$(upgrade_json)" "$(esc_str "$U60_STATE_DIR")"
+}
+
+m_log() {
+	_running=false
+	if [ -d "$U60_LOCK_DIR" ]; then
+		_running=true
+	fi
+	_logtxt=""
+	if [ -r "$U60_LOG_FILE" ]; then
+		_logtxt="$(tail -n 300 "$U60_LOG_FILE" 2>/dev/null | json_escape)"
+	fi
+	printf '{"running":%s,"result":"%s","log":"%s"}\n' \
+		"$_running" \
+		"$(esc_str "$(u60_read_kv "$U60_UPGRADE_STATUS_FILE" result)")" \
+		"$_logtxt"
+}
+
+m_check() {
+	_ok=true
+	"$U60_BIN" check >/dev/null 2>&1 || _ok=false
+	printf '{"ok":%s,"check":%s}\n' "$_ok" "$(check_json)"
+}
+
+# 从 ubus 传入的 JSON 参数中提取字符串字段: input_field <key>
+input_field() {
+	_tmp="/tmp/.u60-updater-args.$$"
+	printf '%s' "${INPUT:-}" > "$_tmp"
+	u60_json_scalar "$_tmp" "$1"
+	rm -f "$_tmp"
+}
+
+m_upgrade() {
+	_tag="$(input_field tag)"
+	if ! u60_valid_tag "$_tag"; then
+		printf '{"ok":false,"error":"缺少或不合法的目标版本号"}\n'
+		return 0
+	fi
+	if [ -d "$U60_LOCK_DIR" ]; then
+		printf '{"ok":false,"error":"已有升级任务正在运行"}\n'
+		return 0
+	fi
+	if [ "$_tag" = "$(u60_current_tag)" ]; then
+		printf '{"ok":false,"error":"目标版本与当前版本相同，无需升级"}\n'
+		return 0
+	fi
+	"$U60_BIN" upgrade "$_tag" </dev/null >/dev/null 2>&1 &
+	printf '{"ok":true,"tag":"%s"}\n' "$(esc_str "$_tag")"
+}
+
+m_rollback() {
+	_confirm="$(input_field confirm)"
+	if [ "$_confirm" != "yes" ]; then
+		printf '{"ok":false,"error":"未确认回退操作"}\n'
+		return 0
+	fi
+	_bc="$(u60_bootctl_bin || :)"
+	if [ -z "$_bc" ]; then
+		printf '{"ok":false,"error":"未找到 u60-bootctl，无法执行回退"}\n'
+		return 0
+	fi
+	if _out="$("$_bc" rollback 2>&1)"; then
+		if [ "${U60_UPDATER_NO_REBOOT:-0}" != "1" ]; then
+			( sleep 5; reboot ) </dev/null >/dev/null 2>&1 &
+		fi
+		printf '{"ok":true,"output":"%s"}\n' "$(esc_str "$_out")"
+	else
+		printf '{"ok":false,"error":"%s"}\n' "$(esc_str "$_out")"
+	fi
+}
+
+case "${1:-}" in
+	list)
+		cat <<'EOF'
+{ "status": {}, "log": {}, "check": {}, "upgrade": { "tag": "str" }, "rollback": { "confirm": "str" } }
+EOF
+		;;
+	call)
+		INPUT="$(cat 2>/dev/null || :)"
+		case "${2:-}" in
+			status) m_status ;;
+			log) m_log ;;
+			check) m_check ;;
+			upgrade) m_upgrade ;;
+			rollback) m_rollback ;;
+			*) printf '{"error":"unknown method"}\n' ;;
+		esac
+		;;
+esac

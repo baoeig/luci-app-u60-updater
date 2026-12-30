@@ -1,0 +1,17 @@
+{
+	"luci-app-u60-updater": {
+		"description": "Grant access to the ZTE U60 Pro firmware updater",
+		"read": {
+			"ubus": {
+				"u60-updater": [ "status", "log" ]
+			},
+			"uci": [ "u60_updater" ]
+		},
+		"write": {
+			"ubus": {
+				"u60-updater": [ "check", "upgrade", "rollback" ]
+			},
+			"uci": [ "u60_updater" ]
+		}
+	}
+}

@@ -1,0 +1,20 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-3.0-or-later
+# luci-app-u60-updater: 开机与配置变更时将 UCI 计划同步到 /etc/crontabs/root。
+# 刻意保持极简，绝不阻塞启动流程（不会触发 90 秒启动看门狗）。
+# shellcheck shell=sh disable=SC2034,SC3043,SC2317
+
+START=95
+USE_PROCD=1
+
+start_service() {
+	/usr/sbin/u60-updater sync-cron >/dev/null 2>&1 || :
+}
+
+reload_service() {
+	/usr/sbin/u60-updater sync-cron >/dev/null 2>&1 || :
+}
+
+service_triggers() {
+	procd_add_reload_trigger "u60_updater"
+}

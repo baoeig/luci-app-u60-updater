@@ -1,0 +1,28 @@
+{
+	"url": "https://api.github.com/repos/baoeig/openwrt-Mu5250/releases/321",
+	"assets_url": "https://api.github.com/repos/baoeig/openwrt-Mu5250/releases/321/assets",
+	"html_url": "https://github.com/baoeig/openwrt-Mu5250/releases/tag/u60-fixture",
+	"id": 321,
+	"tag_name": "u60-fixture",
+	"target_commitish": "main",
+	"name": "U60 Pro OpenWrt 25.12.6 (u60-fixture)",
+	"draft": false,
+	"prerelease": false,
+	"created_at": "2026-12-30T10:00:00Z",
+	"published_at": "2026-12-30T10:34:53Z",
+	"assets": [
+		{
+			"name": "u60-install.sh",
+			"browser_download_url": "https://github.com/baoeig/openwrt-Mu5250/releases/download/u60-fixture/u60-install.sh"
+		},
+		{
+			"name": "u60pro-openwrt-25.12.6-universal.tar.gz",
+			"browser_download_url": "https://github.com/baoeig/openwrt-Mu5250/releases/download/u60-fixture/u60pro-openwrt-25.12.6-universal.tar.gz"
+		},
+		{
+			"name": "u60pro-openwrt-25.12.6-universal.tar.gz.sha256",
+			"browser_download_url": "https://github.com/baoeig/openwrt-Mu5250/releases/download/u60-fixture/u60pro-openwrt-25.12.6-universal.tar.gz.sha256"
+		}
+	],
+	"body": "### 更新内容\n- 修复\t\"双引号\" 与反斜杠 \\\\ 的转义处理\n- 第三行：中文说明与 <html> 符号"
+}

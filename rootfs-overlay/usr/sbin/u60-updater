@@ -1,0 +1,138 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# ZTE U60 Pro (MU5250) OpenWrt 固件在线升级 CLI
+#   check      检查 GitHub 最新 Release 并写入状态目录
+#   upgrade    下载并执行 u60-install.sh 升级到指定(或最新)版本，成功后自动重启
+#   auto       定时任务入口：仅当最新版本与当前版本不同才升级，绝不重刷同版本
+#   sync-cron  依据 /etc/config/u60_updater 同步 /etc/crontabs/root
+# shellcheck disable=SC1090,SC2154
+set -u
+
+U60_LIB="${U60_UPDATER_LIB:-/usr/libexec/u60-updater/common.sh}"
+. "$U60_LIB"
+
+usage() {
+	cat <<'EOF'
+用法: u60-updater <命令>
+  check            检查 GitHub 最新 Release 并写入状态目录
+  upgrade [tag]    下载并执行 u60-install.sh 升级到指定(或最新)版本
+  auto             定时任务入口: 仅当最新版本与当前版本不同才升级
+  sync-cron        依据 /etc/config/u60_updater 同步 /etc/crontabs/root
+EOF
+}
+
+syslog() {
+	if command -v logger >/dev/null 2>&1; then
+		logger -t u60-updater "$*" 2>/dev/null || :
+	fi
+}
+
+cmd_check() {
+	if u60_do_check; then
+		printf 'current_tag=%s\n' "$(u60_current_tag)"
+		printf 'latest_tag=%s\n' "$(cat "$U60_CHECK_TAG_FILE" 2>/dev/null)"
+		printf 'published_at=%s\n' "$(cat "$U60_CHECK_PUBLISHED_FILE" 2>/dev/null)"
+		return 0
+	fi
+	printf 'error=%s\n' "$(cat "$U60_CHECK_ERROR_FILE" 2>/dev/null)" >&2
+	return 1
+}
+
+cmd_upgrade() {
+	_tag="${1:-}"
+	mkdir -p "$(dirname "$U60_LOCK_DIR")" 2>/dev/null || :
+	if ! mkdir "$U60_LOCK_DIR" 2>/dev/null; then
+		echo "已有升级任务正在运行 ($U60_LOCK_DIR)" >&2
+		return 1
+	fi
+	trap 'rmdir "$U60_LOCK_DIR" 2>/dev/null || :' EXIT
+	mkdir -p "$U60_STATE_DIR" 2>/dev/null || :
+	: > "$U60_LOG_FILE"
+	u60_log "===== U60 固件升级任务开始 ====="
+
+	if [ -z "$_tag" ]; then
+		u60_log "未指定目标版本，正在检查最新 Release..."
+		if ! u60_do_check; then
+			u60_log "检查更新失败: $(cat "$U60_CHECK_ERROR_FILE" 2>/dev/null)"
+			u60_set_upgrade_status failed ""
+			return 1
+		fi
+		_tag="$(cat "$U60_CHECK_TAG_FILE" 2>/dev/null)"
+	fi
+	if ! u60_valid_tag "$_tag"; then
+		u60_log "目标版本号不合法: $_tag"
+		u60_set_upgrade_status failed "$_tag"
+		return 1
+	fi
+
+	_cur="$(u60_current_tag)"
+	if [ "$_tag" = "$_cur" ] && [ "${U60_UPDATER_FORCE:-0}" != "1" ]; then
+		u60_log "当前已是版本 $_cur，无需升级。"
+		u60_set_upgrade_status skipped "$_tag"
+		return 0
+	fi
+
+	_repo="$(u60_cfg_get github_repo "$U60_DEFAULT_REPO")"
+	if ! u60_valid_repo "$_repo"; then
+		u60_log "GitHub 仓库名不合法: $_repo"
+		u60_set_upgrade_status failed "$_tag"
+		return 1
+	fi
+
+	_base="https://github.com/$_repo/releases/download/$_tag"
+	_eff="$(u60_effective_url "$_base")"
+	u60_set_upgrade_status running "$_tag"
+	u60_log "当前版本: $_cur -> 目标版本: $_tag"
+	u60_log "下载地址目录: $_eff"
+
+	_inst="$U60_STATE_DIR/.u60-install.$$.sh"
+	u60_log "正在下载安装脚本: $_eff/u60-install.sh"
+	if ! u60_fetch "$_eff/u60-install.sh" "$_inst"; then
+		u60_log "安装脚本下载失败，升级中止；当前系统未受影响。"
+		u60_set_upgrade_status failed "$_tag"
+		syslog "upgrade to $_tag failed: installer download error"
+		return 1
+	fi
+
+	u60_log "开始执行: sh u60-install.sh --base-url $_eff --no-reboot -y"
+	if sh "$_inst" --base-url "$_eff" --no-reboot -y >> "$U60_LOG_FILE" 2>&1; then
+		rm -f "$_inst"
+		u60_set_upgrade_status success "$_tag"
+		u60_log "升级成功！新版本已写入备用槽位，设备即将重启（首次启动受 90 秒看门狗保护，异常自动回退）..."
+		syslog "upgrade to $_tag succeeded, rebooting"
+		sync
+		if [ "${U60_UPDATER_NO_REBOOT:-0}" != "1" ]; then
+			reboot
+		fi
+		return 0
+	fi
+	rm -f "$_inst"
+	u60_set_upgrade_status failed "$_tag"
+	u60_log "升级失败，详见以上日志；当前系统未受影响。"
+	syslog "upgrade to $_tag failed"
+	return 1
+}
+
+cmd_auto() {
+	if ! u60_do_check; then
+		syslog "scheduled check failed: $(cat "$U60_CHECK_ERROR_FILE" 2>/dev/null)"
+		return 0
+	fi
+	_latest="$(cat "$U60_CHECK_TAG_FILE" 2>/dev/null)"
+	_cur="$(u60_current_tag)"
+	if [ -z "$_latest" ] || [ "$_latest" = "$_cur" ]; then
+		syslog "scheduled check: already up to date ($_cur)"
+		return 0
+	fi
+	syslog "scheduled upgrade: $_cur -> $_latest"
+	cmd_upgrade "$_latest"
+}
+
+case "${1:-}" in
+	check) cmd_check ;;
+	upgrade) shift; cmd_upgrade "${1:-}" ;;
+	auto) cmd_auto ;;
+	sync-cron) u60_sync_cron ;;
+	'' | -h | --help | help) usage ;;
+	*) usage >&2; exit 2 ;;
+esac

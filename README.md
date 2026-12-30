@@ -1,0 +1,1 @@
+# luci-app-u60-updater

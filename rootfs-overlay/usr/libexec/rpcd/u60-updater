@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# rpcd exec 插件: ubus 对象 "u60-updater"，为 LuCI 前端提供状态/检查/升级/回退接口
+# rpcd exec 插件: ubus 对象 "u60-updater"，为 LuCI 前端提供状态/检查/升级/回退/关机接口
 # shellcheck disable=SC1090,SC2154
 set -u
 
@@ -157,10 +157,35 @@ m_rollback() {
 	fi
 }
 
+u60_poweroff_bin() {
+	_pbin="${U60_POWEROFF_BIN:-/sbin/poweroff}"
+	if [ -x "$_pbin" ]; then
+		printf '%s' "$_pbin"
+		return 0
+	fi
+	return 1
+}
+
+m_poweroff() {
+	_pbin="$(u60_poweroff_bin || :)"
+	if [ -z "$_pbin" ]; then
+		printf '{"ok":false,"error":"未找到可执行的关机程序 /sbin/poweroff"}\n'
+		return 0
+	fi
+	if [ -d "$U60_LOCK_DIR" ]; then
+		printf '{"ok":false,"error":"固件升级正在进行，禁止关机以免损坏系统"}\n'
+		return 0
+	fi
+	# 延迟执行，确保 ubus/HTTP 响应先返回；BusyBox ash 兼容。
+	# U60_POWEROFF_BIN 仅用于测试覆盖，生产环境固定走 /sbin/poweroff。
+	( sleep 2; exec "$_pbin" ) >/dev/null 2>&1 </dev/null &
+	printf '{"ok":true,"message":"%s"}\n' "$(esc_str "正在安全关机，页面连接即将断开…")"
+}
+
 case "${1:-}" in
 	list)
 		cat <<'EOF'
-{ "status": {}, "log": {}, "check": {}, "upgrade": { "tag": "str" }, "rollback": { "confirm": "str" } }
+{ "status": {}, "log": {}, "check": {}, "upgrade": { "tag": "str" }, "rollback": { "confirm": "str" }, "poweroff": {} }
 EOF
 		;;
 	call)
@@ -171,6 +196,7 @@ EOF
 			check) m_check ;;
 			upgrade) m_upgrade ;;
 			rollback) m_rollback ;;
+			poweroff) m_poweroff ;;
 			*) printf '{"error":"unknown method"}\n' ;;
 		esac
 		;;

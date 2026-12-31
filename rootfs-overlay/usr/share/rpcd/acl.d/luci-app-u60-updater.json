@@ -1,6 +1,6 @@
 {
 	"luci-app-u60-updater": {
-		"description": "Grant access to the ZTE U60 Pro firmware updater",
+		"description": "Grant access to the ZTE U60 Pro firmware updater and poweroff",
 		"read": {
 			"ubus": {
 				"u60-updater": [ "status", "log" ]
@@ -9,9 +9,12 @@
 		},
 		"write": {
 			"ubus": {
-				"u60-updater": [ "check", "upgrade", "rollback" ]
+				"u60-updater": [ "check", "upgrade", "rollback", "poweroff" ]
 			},
-			"uci": [ "u60_updater" ]
+			"uci": [ "u60_updater" ],
+			"file": {
+				"/sbin/poweroff": [ "exec" ]
+			}
 		}
 	}
 }

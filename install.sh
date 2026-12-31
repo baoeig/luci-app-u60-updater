@@ -1,13 +1,24 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # luci-app-u60-updater 独立安装脚本:
-# 在已运行定制 OpenWrt 25.12.6 的 ZTE U60 Pro (MU5250) 上直接安装本插件。
-# 用法: sh install.sh [目标根目录, 默认 /]
+# 在已运行定制 OpenWrt 25.12.6 的 ZTE U60 Pro (MU5250) 上直接安装本插件，
+# 或把文件安装进离线 rootfs（构建时 DESTDIR=... 或传入目标根目录）。
+# 用法:
+#   sh install.sh                  # 安装到正在运行的路由器 /
+#   sh install.sh /path/to/rootfs  # 安装到离线 rootfs
+#   DESTDIR=/path/to/rootfs sh install.sh
 set -eu
 
 SELF_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 OVERLAY="$SELF_DIR/rootfs-overlay"
-DEST="${1:-/}"
+
+if [ -n "${1:-}" ]; then
+	DEST="$1"
+elif [ -n "${DESTDIR:-}" ]; then
+	DEST="$DESTDIR"
+else
+	DEST="/"
+fi
 
 if [ ! -d "$OVERLAY" ]; then
 	echo "错误: 未找到 $OVERLAY，请在完整的仓库目录中运行本脚本。" >&2
@@ -56,15 +67,17 @@ if [ "$DEST" = "/" ]; then
 		/etc/init.d/u60-updater enable 2>/dev/null || :
 		/etc/init.d/u60-updater start 2>/dev/null || :
 	fi
-	echo "正在重启 rpcd 与 uhttpd ..."
+	echo "正在重启 rpcd 与 uhttpd，并清除 LuCI 缓存 ..."
 	if [ -x /etc/init.d/rpcd ]; then
 		/etc/init.d/rpcd restart 2>/dev/null || :
 	fi
 	if [ -x /etc/init.d/uhttpd ]; then
 		/etc/init.d/uhttpd restart 2>/dev/null || :
 	fi
+	rm -f /tmp/luci-indexcache 2>/dev/null || :
+	rm -rf /tmp/luci-modulecache 2>/dev/null || :
 	echo ""
-	echo "安装完成！请刷新 LuCI 后台，在「系统 → U60 固件升级」中使用。"
+	echo "安装完成！请刷新 LuCI 后台，在「系统 → U60 固件升级」与「系统 → 关机」中使用。"
 else
 	echo "安装完成（目标目录: $DEST）。"
 fi

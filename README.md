@@ -1,10 +1,10 @@
 # luci-app-u60-updater
 
-ZTE U60 Pro (MU5250) 定制 OpenWrt 25.12.6 专用 **LuCI 在线固件升级插件**。
+ZTE U60 Pro (MU5250) 定制 OpenWrt 25.12.6 专用 **LuCI 在线固件升级插件**，并提供 **「系统 → 关机」** 安全关机入口。
 
 配套固件仓库: [baoeig/openwrt-Mu5250](https://github.com/baoeig/openwrt-Mu5250)（Release 标签形如 `u60-<shortsha>`，资产包含 `u60-install.sh` 与 `u60pro-openwrt-25.12.6-universal.tar.gz`）。
 
-安装后在 LuCI 后台 **「系统 → U60 固件升级」** 中使用（界面全中文）。
+安装后在 LuCI 后台 **「系统 → U60 固件升级」** 与 **「系统 → 关机」** 中使用（界面全中文）。
 
 ## 功能特性
 
@@ -26,10 +26,15 @@ ZTE U60 Pro (MU5250) 定制 OpenWrt 25.12.6 专用 **LuCI 在线固件升级插�
 
 升级日志与检查状态保存在 `/data/openwrt-custom/state/u60-updater/`（位于 A/B rootfs 槽位之外，升级后依然保留）。
 
+### 4. 系统关机
+- 菜单 **「系统 → 关机」**（`admin/system/poweroff`，位于「重启」之后）；
+- 页面说明安全关机行为：保存电池电量并刷新电量计；若已连接 USB 充电则进入静默关机充电；再次开机需长按机身电源键；
+- 「立即关机」需二次确认后调用 ubus `u60-updater poweroff`；后端检查 `/sbin/poweroff` 可执行、升级锁未占用，再延迟分离执行硬件安全关机包装脚本，以便 HTTP/ubus 先返回。
+
 ## 目录结构
 
 ```
-install.sh                                                  # 独立安装脚本（在已运行的 U60 Pro 上执行）
+install.sh                                                  # 独立安装脚本（运行中的路由器，或 DESTDIR= 离线 rootfs）
 rootfs-overlay/
 ├── etc/
 │   ├── config/u60_updater                                  # UCI 默认配置
@@ -38,18 +43,20 @@ rootfs-overlay/
 ├── usr/
 │   ├── sbin/u60-updater                                    # CLI: check / upgrade / auto / sync-cron
 │   ├── libexec/
-│   │   ├── rpcd/u60-updater                                # ubus 后端 (对象 "u60-updater")
+│   │   ├── rpcd/u60-updater                                # ubus 后端 (对象 "u60-updater"，含 poweroff)
 │   │   └── u60-updater/common.sh                           # 共享函数库
 │   └── share/
-│       ├── luci/menu.d/luci-app-u60-updater.json           # LuCI 菜单 (admin/system/u60-updater)
+│       ├── luci/menu.d/luci-app-u60-updater.json           # LuCI 菜单 (升级 + 关机)
 │       └── rpcd/acl.d/luci-app-u60-updater.json            # LuCI ACL
-└── www/luci-static/resources/view/u60/updater.js           # LuCI 25.12 JS 视图
+└── www/luci-static/resources/view/u60/
+    ├── updater.js                                          # 固件升级 LuCI 25.12 JS 视图
+    └── poweroff.js                                         # 关机 LuCI 25.12 JS 视图
 tests/run-tests.sh                                          # 自动化测试（mock 临时根目录）
 ```
 
 所有脚本均为严格 POSIX `/bin/sh`（BusyBox ash 兼容，无 bashism，并发保护使用 `mkdir` 锁目录）。
 
-## 安装方式一：在运行中的 U60 Pro 上独立安装
+## 安装方式一：在运行中的 U60 Pro 上独立安装，或安装到离线 rootfs
 
 ```sh
 # 电脑上执行：
@@ -60,7 +67,15 @@ cd /tmp/luci-app-u60-updater
 sh install.sh
 ```
 
-安装脚本会把 `rootfs-overlay/` 复制到 `/`（已有的 `/etc/config/u60_updater` 用户配置自动保留）、设置可执行权限、启用 `u60-updater` 服务并重启 `rpcd` 与 `uhttpd`。完成后刷新 LuCI 即可看到菜单。
+安装脚本会把 `rootfs-overlay/` 复制到目标根目录（已有的 `/etc/config/u60_updater` 用户配置自动保留）并设置可执行权限。安装到正在运行的路由器（目标为 `/`）时，还会启用 `u60-updater` 服务、重启 `rpcd` 与 `uhttpd`，并清除 `/tmp/luci-indexcache` 与 `/tmp/luci-modulecache`。完成后刷新 LuCI 即可看到菜单。
+
+构建或打包离线 rootfs 时可使用：
+
+```sh
+DESTDIR=/path/to/rootfs sh install.sh
+# 或
+sh install.sh /path/to/rootfs
+```
 
 ## 安装方式二：GitHub Actions 构建时集成（overlay 叠加）
 
@@ -122,8 +137,9 @@ shellcheck install.sh tests/run-tests.sh rootfs-overlay/etc/init.d/u60-updater \
   rootfs-overlay/usr/sbin/u60-updater rootfs-overlay/usr/libexec/rpcd/u60-updater \
   rootfs-overlay/usr/libexec/u60-updater/common.sh
 node -e 'new Function(require("fs").readFileSync("rootfs-overlay/www/luci-static/resources/view/u60/updater.js","utf8"))'
+node -e 'new Function(require("fs").readFileSync("rootfs-overlay/www/luci-static/resources/view/u60/poweroff.js","utf8"))'
 python3 -m json.tool rootfs-overlay/usr/share/luci/menu.d/luci-app-u60-updater.json
 python3 -m json.tool rootfs-overlay/usr/share/rpcd/acl.d/luci-app-u60-updater.json
 ```
 
-测试在临时根目录中以 mock 的 `uci` / `curl` / `u60-bootctl` 运行，覆盖：镜像地址规范化、版本文件解析与版本比较、Release 检查（含镜像兜底与失败路径）、升级流程（同版本跳过、并发锁、失败状态）、cron 同步（幂等、非法输入回退）、rpcd JSON 接口与中文/特殊字符转义、`install.sh` 安装与配置保留。
+测试在临时根目录中以 mock 的 `uci` / `curl` / `u60-bootctl` / `U60_POWEROFF_BIN` 运行，覆盖：镜像地址规范化、版本文件解析与版本比较、Release 检查（含镜像兜底与失败路径）、升级流程（同版本跳过、并发锁、失败状态）、cron 同步（幂等、非法输入回退）、rpcd JSON 接口与中文/特殊字符转义、关机接口（mock 电源程序、升级锁拒绝、BusyBox ash）、`install.sh` 安装与配置保留（含 `DESTDIR`）。

@@ -3,7 +3,8 @@
 #   1. 静态校验: shellcheck / JS 语法 / JSON 语法（工具存在时）
 #   2. 行为测试: 在临时根目录 + mock 命令(uci/curl/wget)下验证
 #      镜像地址规范化、版本文件解析、Release 检查、版本比较(auto)、
-#      升级流程(含锁与失败路径)、cron 同步、rpcd JSON 接口与转义、install.sh。
+#      升级流程(含锁与失败路径)、cron 同步、rpcd JSON 接口与转义、
+#      rpcd 关机(含升级锁拒绝与 mock 电源程序)、install.sh。
 # shellcheck disable=SC1090
 set -u
 
@@ -107,10 +108,30 @@ else
 	echo "skip - 未安装 shellcheck"
 fi
 
+_rc=0
+echo "$SH_FILES" | while IFS= read -r f; do
+	sh -n "$f" || exit 1
+done || _rc=1
+assert_true "POSIX sh -n 语法校验通过" "$_rc"
+
+if command -v busybox >/dev/null 2>&1; then
+	_rc=0
+	echo "$SH_FILES" | while IFS= read -r f; do
+		busybox ash -n "$f" || exit 1
+	done || _rc=1
+	assert_true "BusyBox ash -n 语法校验通过" "$_rc"
+else
+	echo "skip - 未安装 busybox"
+fi
+
 if command -v node >/dev/null 2>&1; then
 	_rc=0
-	node -e 'new Function(require("fs").readFileSync(process.argv[1], "utf8"))' \
-		"$OVERLAY/www/luci-static/resources/view/u60/updater.js" || _rc=1
+	for js in \
+		"$OVERLAY/www/luci-static/resources/view/u60/updater.js" \
+		"$OVERLAY/www/luci-static/resources/view/u60/poweroff.js"; do
+		node -e 'new Function(require("fs").readFileSync(process.argv[1], "utf8"))' \
+			"$js" || _rc=1
+	done
 	assert_true "LuCI 视图 JS 语法校验通过" "$_rc"
 else
 	echo "skip - 未安装 node"
@@ -146,6 +167,8 @@ export U60_UPDATER_BIN="$CLI"
 export U60_UPDATER_LOCK_DIR="$TDIR/u60.lock"
 export U60_UPDATER_NO_REBOOT=1
 export U60_BOOTCTL="$BINDIR/u60-bootctl"
+export U60_POWEROFF_BIN="$BINDIR/mock-poweroff"
+export POWEROFF_MARKER="$TDIR/poweroff-called"
 
 STATE="$ROOT/data/openwrt-custom/state/u60-updater"
 
@@ -210,6 +233,12 @@ touch "${TDIR_REBOOT_MARKER:?}"
 EOF
 export TDIR_REBOOT_MARKER="$TDIR/reboot-called"
 
+cat > "$BINDIR/mock-poweroff" <<'EOF'
+#!/bin/sh
+# 测试 mock: 记录关机调用，绝不触碰真实电源
+touch "${POWEROFF_MARKER:?}"
+EOF
+
 cat > "$BINDIR/u60-bootctl" <<'EOF'
 #!/bin/sh
 case "${1:-}" in
@@ -258,7 +287,7 @@ set_version() { # tag
 }
 
 reset_state() {
-	rm -rf "$ROOT/data" "$U60_UPDATER_LOCK_DIR" "$INSTALLER_LOG" "$TDIR_REBOOT_MARKER"
+	rm -rf "$ROOT/data" "$U60_UPDATER_LOCK_DIR" "$INSTALLER_LOG" "$TDIR_REBOOT_MARKER" "$POWEROFF_MARKER"
 	rm -f "$MOCK_LOG" "$MOCK_FAIL_ALL" "$MOCK_FAIL_DIRECT_API" "$UCI_MOCK_DIR"/*
 	: > "$MOCK_LOG"
 	export MOCK_INSTALLER="$TDIR/mock-installer-ok.sh"
@@ -544,7 +573,93 @@ case "$(jget "$OUT" output)" in
 esac
 
 # ==========================================================================
-# 第 10 部分: install.sh
+# 第 10 部分: rpcd 关机
+# ==========================================================================
+echo "=== rpcd 关机 ==="
+reset_state
+
+OUT="$("$RPCD" list)"
+assert_valid_json "list 含 poweroff 且 JSON 合法" "$OUT"
+TESTS=$((TESTS + 1))
+case "$OUT" in
+	*poweroff*) printf 'ok %d - list: 声明 poweroff 方法\n' "$TESTS" ;;
+	*) FAILS=$((FAILS + 1)); printf 'FAIL %d - list: 未声明 poweroff\n' "$TESTS" ;;
+esac
+
+# 缺少可执行关机程序时拒绝
+_saved_pbin="$U60_POWEROFF_BIN"
+U60_POWEROFF_BIN="$TDIR/missing-poweroff"
+export U60_POWEROFF_BIN
+OUT="$(printf '{}' | "$RPCD" call poweroff)"
+assert_valid_json "poweroff: 缺少程序时输出合法 JSON" "$OUT"
+assert_eq "poweroff: 缺少程序时拒绝" "false" "$(jget "$OUT" ok)"
+assert_not_exists "poweroff: 缺少程序时未调用 mock" "$POWEROFF_MARKER"
+U60_POWEROFF_BIN="$_saved_pbin"
+export U60_POWEROFF_BIN
+
+# 升级锁存在时拒绝，防止刷写中途断电
+mkdir -p "$U60_UPDATER_LOCK_DIR"
+OUT="$(printf '{}' | "$RPCD" call poweroff)"
+assert_valid_json "poweroff: 升级锁存在时输出合法 JSON" "$OUT"
+assert_eq "poweroff: 升级锁存在时拒绝" "false" "$(jget "$OUT" ok)"
+TESTS=$((TESTS + 1))
+case "$(jget "$OUT" error)" in
+	*"升级"*) printf 'ok %d - poweroff: 升级锁拒绝信息明确\n' "$TESTS" ;;
+	*) FAILS=$((FAILS + 1)); printf 'FAIL %d - poweroff: 升级锁拒绝信息缺失\n' "$TESTS" ;;
+esac
+sleep 3
+assert_not_exists "poweroff: 升级锁存在时未执行关机程序" "$POWEROFF_MARKER"
+rmdir "$U60_UPDATER_LOCK_DIR"
+
+# 正常接受: 立即返回，延迟后调用 mock 关机程序
+_start="$(date +%s)"
+OUT="$(printf '{}' | "$RPCD" call poweroff)"
+_elapsed=$(( $(date +%s) - _start ))
+assert_valid_json "poweroff 输出合法 JSON" "$OUT"
+assert_eq "poweroff: 接受关机请求" "true" "$(jget "$OUT" ok)"
+assert_eq "poweroff: 返回关机提示" "正在安全关机，页面连接即将断开…" "$(jget "$OUT" message)"
+TESTS=$((TESTS + 1))
+if [ "$_elapsed" -lt 2 ]; then
+	printf 'ok %d - poweroff: ubus 调用立即返回(未阻塞等待关机)\n' "$TESTS"
+else
+	FAILS=$((FAILS + 1))
+	printf 'FAIL %d - poweroff: 调用耗时 %s 秒，疑似未后台分离\n' "$TESTS" "$_elapsed"
+fi
+assert_not_exists "poweroff: 返回时 mock 尚未执行(延迟关机)" "$POWEROFF_MARKER"
+_i=0
+while [ "$_i" -lt 40 ] && [ ! -f "$POWEROFF_MARKER" ]; do
+	sleep 0.2
+	_i=$((_i + 1))
+done
+TESTS=$((TESTS + 1))
+if [ -f "$POWEROFF_MARKER" ]; then
+	printf 'ok %d - poweroff: 延迟后执行了 mock 关机程序\n' "$TESTS"
+else
+	FAILS=$((FAILS + 1))
+	printf 'FAIL %d - poweroff: mock 关机程序未被调用\n' "$TESTS"
+fi
+
+if command -v busybox >/dev/null 2>&1; then
+	reset_state
+	OUT="$(printf '{}' | busybox ash "$RPCD" call poweroff)"
+	assert_valid_json "poweroff: BusyBox ash 调用输出合法 JSON" "$OUT"
+	assert_eq "poweroff: BusyBox ash 接受关机请求" "true" "$(jget "$OUT" ok)"
+	_i=0
+	while [ "$_i" -lt 40 ] && [ ! -f "$POWEROFF_MARKER" ]; do
+		sleep 0.2
+		_i=$((_i + 1))
+	done
+	TESTS=$((TESTS + 1))
+	if [ -f "$POWEROFF_MARKER" ]; then
+		printf 'ok %d - poweroff: BusyBox ash 延迟后执行 mock 关机程序\n' "$TESTS"
+	else
+		FAILS=$((FAILS + 1))
+		printf 'FAIL %d - poweroff: BusyBox ash 未调用 mock 关机程序\n' "$TESTS"
+	fi
+fi
+
+# ==========================================================================
+# 第 11 部分: install.sh
 # ==========================================================================
 echo "=== install.sh ==="
 FAKEROOT="$TDIR/fakeroot"
@@ -558,7 +673,8 @@ for f in \
 	"$FAKEROOT/usr/libexec/u60-updater/common.sh" \
 	"$FAKEROOT/usr/share/luci/menu.d/luci-app-u60-updater.json" \
 	"$FAKEROOT/usr/share/rpcd/acl.d/luci-app-u60-updater.json" \
-	"$FAKEROOT/www/luci-static/resources/view/u60/updater.js"; do
+	"$FAKEROOT/www/luci-static/resources/view/u60/updater.js" \
+	"$FAKEROOT/www/luci-static/resources/view/u60/poweroff.js"; do
 	TESTS=$((TESTS + 1))
 	if [ -f "$f" ]; then
 		printf 'ok %d - 已安装 %s\n' "$TESTS" "${f#"$FAKEROOT"}"
@@ -584,6 +700,23 @@ printf '\noption github_repo %s\n' "'user/custom-repo'" >> "$FAKEROOT/etc/config
 sh "$REPO_DIR/install.sh" "$FAKEROOT" >/dev/null
 assert_file_contains "重复安装保留用户已有配置" \
 	"$FAKEROOT/etc/config/u60_updater" "user/custom-repo"
+
+assert_file_contains "菜单包含关机入口" \
+	"$FAKEROOT/usr/share/luci/menu.d/luci-app-u60-updater.json" '"admin/system/poweroff"'
+assert_file_contains "ACL 授予 poweroff ubus 写权限" \
+	"$FAKEROOT/usr/share/rpcd/acl.d/luci-app-u60-updater.json" '"poweroff"'
+
+FAKEROOT_DESTDIR="$TDIR/fakeroot-destdir"
+DESTDIR="$FAKEROOT_DESTDIR" sh "$REPO_DIR/install.sh" >/dev/null
+assert_true "DESTDIR 方式安装成功" "$?"
+TESTS=$((TESTS + 1))
+if [ -f "$FAKEROOT_DESTDIR/www/luci-static/resources/view/u60/poweroff.js" ] && \
+	[ -f "$FAKEROOT_DESTDIR/usr/libexec/rpcd/u60-updater" ]; then
+	printf 'ok %d - DESTDIR 安装包含关机页面与 rpcd 后端\n' "$TESTS"
+else
+	FAILS=$((FAILS + 1))
+	printf 'FAIL %d - DESTDIR 安装缺少关机相关文件\n' "$TESTS"
+fi
 
 # ==========================================================================
 echo ""
